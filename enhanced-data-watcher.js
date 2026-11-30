@@ -2,6 +2,8 @@ import chokidar from 'chokidar';
 import fs from 'fs';
 import path from 'path';
 import { Pool } from 'pg';
+import { v4 as uuidv4 } from 'uuid';
+import { collectTradeCandidates, normalizeCandidate } from './signal-contract.js';
 
 class EnhancedDataWatcher {
     constructor(dbPool, watchDirectory) {
@@ -660,7 +662,6 @@ class EnhancedDataWatcher {
     async createTradeRecordsFromAnalysis(client, sessionId, data, fileInfo) {
         if (!data.price_targets && !data.ta_price_targets) return;
 
-        const { v4: uuidv4 } = require('uuid');
         
         // Process enhanced price targets
         if (data.price_targets) {
@@ -684,7 +685,6 @@ class EnhancedDataWatcher {
     }
 
     async createTradesFromTargets(client, sessionId, targets, targetType, data, fileInfo) {
-        const { v4: uuidv4 } = require('uuid');
         
         const longTargets = targets.long_targets || [];
         const shortTargets = targets.short_targets || [];
@@ -701,8 +701,10 @@ class EnhancedDataWatcher {
     }
 
     async insertSingleTrade(client, sessionId, target, direction, targetType, data, fileInfo) {
-        const { v4: uuidv4 } = require('uuid');
         
+        const candidate = normalizeCandidate(target, direction, targetType, data.current_price);
+        if (!candidate) return;
+        target = candidate;
         const tradeId = uuidv4();
         const query = `
             INSERT INTO trades (
@@ -720,7 +722,7 @@ class EnhancedDataWatcher {
             data.asset || fileInfo.asset,
             direction,
             this.sanitizeNumericValue(target.entry_price || target.entry, 'entry_price'),
-            this.sanitizeNumericValue(target.target_price || target.take_profit || data.current_price, 'target_price'),
+            this.sanitizeNumericValue(target.take_profit, 'target_price'),
             this.sanitizeNumericValue(target.stop_loss, 'stop_price'),
             this.sanitizeNumericValue(data.current_price, 'current_price'),
             this.sanitizeNumericValue(target.confidence, 'confidence'),
@@ -775,35 +777,20 @@ class EnhancedDataWatcher {
         if (data.clusters?.long_clusters) {
             longClusterCount = data.clusters.long_clusters.length;
             data.clusters.long_clusters.forEach(cluster => {
-                totalPositions += cluster.positions?.length || 0;
+                totalPositions += cluster.position_count ?? cluster.positions?.length ?? 0;
             });
         }
         if (data.clusters?.short_clusters) {
             shortClusterCount = data.clusters.short_clusters.length;
             data.clusters.short_clusters.forEach(cluster => {
-                totalPositions += cluster.positions?.length || 0;
+                totalPositions += cluster.position_count ?? cluster.positions?.length ?? 0;
             });
         }
         
-        // Extract targets and create trades
-        const allTargets = [
-            ...(data.price_targets?.long_targets || []).map(t => ({...t, direction: 'long', type: 'standard'})),
-            ...(data.price_targets?.short_targets || []).map(t => ({...t, direction: 'short', type: 'standard'})),
-            ...(data.ta_price_targets?.long_targets || []).map(t => ({...t, direction: 'long', type: 'ta_based'})),
-            ...(data.ta_price_targets?.short_targets || []).map(t => ({...t, direction: 'short', type: 'ta_based'})),
-            ...(data.ta_price_targets?.ranges || []).map(t => ({...t, type: 'ta_range'}))
-        ];
-        
-        // If no targets, create one default entry to preserve the analysis
-        if (allTargets.length === 0) {
-            allTargets.push({
-                direction: data.summary?.dominant_bias || 'long',
-                type: 'analysis_only',
-                entry_price: data.current_price,
-                confidence: 0.5
-            });
-        }
-        
+        // Preserve analysis-only snapshots separately in analysis_sessions.
+        // Never fabricate a trade when no valid candidate exists.
+        const allTargets = collectTradeCandidates(data);
+
         for (const target of allTargets) {
             const query = `
                 INSERT INTO comprehensive_trades (
@@ -836,7 +823,7 @@ class EnhancedDataWatcher {
                 fileInfo.asset,                                                                    // $1
                 target.direction,                                                                  // $2
                 this.sanitizeNumericValue(target.entry_price || target.entry),                   // $3
-                this.sanitizeNumericValue(target.target_price || target.take_profit),            // $4
+                this.sanitizeNumericValue(target.take_profit),                                  // $4
                 this.sanitizeNumericValue(target.stop_loss),                                      // $5
                 this.sanitizeNumericValue(data.current_price),                                    // $6
                 this.sanitizeNumericValue(target.confidence),                                     // $7
@@ -847,7 +834,12 @@ class EnhancedDataWatcher {
                 target.tp_range,                                                                   // $12
                 target.sl_range,                                                                   // $13
                 this.sanitizeNumericValue(target.duration_confidence),                           // $14
-                JSON.stringify(data), // COMPLETE original JSON preserved                         // $15
+                JSON.stringify({ ...data, selected_signal: {
+                    strategy: target.strategy, liquidation_side: target.liquidation_side,
+                    entry_mode: target.entry_mode, trigger_score: target.trigger_probability ?? null,
+                    reversal_evidence: target.reversal_evidence ?? null,
+                    cluster_price: target.cluster_price ?? null
+                } }), // Original analysis plus selected candidate metadata                         // $15
                 (data.clusters?.metadata?.total_count || (longClusterCount + shortClusterCount)), // $16
                 totalPositions,                                                                    // $17
                 longClusterCount,                                                                  // $18

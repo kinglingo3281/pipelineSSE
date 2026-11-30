@@ -327,6 +327,9 @@ function prepareBroadcastData(trades) {
         // Individual columns (dominant_bias, etc.) are already present from SQL SELECT
         return {
             ...tradeWithoutEnhanced,
+            strategy: enhanced_data?.selected_signal?.strategy,
+            liquidation_side: enhanced_data?.selected_signal?.liquidation_side,
+            entry_mode: enhanced_data?.selected_signal?.entry_mode,
             // Add minimal enhanced_data marker for client detection
             enhanced_data: {
                 available: !!enhanced_data,

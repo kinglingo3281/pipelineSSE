@@ -127,3 +127,7 @@ The SSE stream distributes shared analytical cache data, not account-specific wa
 ### Stream access modes
 
 `SSE_ACCESS_MODE=public` explicitly enables the shared read-only cache stream without browser signing material. It is not intended for account data or private feeds. The default `legacy` mode retains the old request format for existing clients, requires a configured gate key, and is only a casual-access deterrent. Both modes use configurable connection and read-request limits; configure the proxy/edge to preserve client identity where appropriate, and tune rate limits from measured load. The read-only detail endpoints are rate-limited as well. Ingestion remains separately authenticated. The server creates connection IDs in public mode, rejects overlapping legacy IDs and removes only the matching response on disconnect. No wallet or user permissions are granted by a stream connection.
+
+### Candidate data contract
+
+The ingestion watcher validates finite positive prices, actual take-profit/stop geometry, and consistent strategy/entry mode before writing trade rows. Empty analysis is preserved in the analysis session rather than emitted as a fabricated signal. The selected candidate metadata is retained within the existing JSON column and forwarded in the lightweight SSE payload without changing database schema. Legacy signal types remain available. No automatic breakout execution is added.
