@@ -12,6 +12,10 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createFrame, writeFrame, fanout } from './stream-fanout.js';
+import { prepareBroadcastData } from './stream-payload.js';
+import { createTradeCache } from './trade-cache.js';
+import { createStreamAccess } from './stream-access.js';
+import { createV3Handler } from './v3-ingestion.js';
 // Enhanced data watcher (external to electron-client)
 import EnhancedDataWatcher from '../../../enhanced-data-watcher.js';
 // Monitoring system
@@ -43,7 +47,7 @@ function isInStartupGracePeriod() {
 }
 
 // Security tracking
-const failedAttempts = new Map();
+const {failedAttempts,checkFailedAuthLimit,recordFailedAuth,validateAuth}=createStreamAccess({key:CLIENT_AUTH_KEY,timeout:AUTH_TIMEOUT,windowMs:FAILED_ATTEMPT_WINDOW,maxAttempts:MAX_FAILED_ATTEMPTS,log});
 const connectionIPs = new WeakMap();
 
 const app = express();
@@ -212,35 +216,13 @@ function sendToClient(clientId, type, data) {
         .catch(error => dropStream(clientId, res, error));
 }
 
-// Prepare broadcast data - strip full enhanced_data to reduce size
-function prepareBroadcastData(trades) {
-    if (!Array.isArray(trades)) return trades;
-    
-    return trades.map(trade => {
-        const { enhanced_data, ...tradeWithoutEnhanced } = trade;
-        
-        // Return trade with essential columns only (enhanced_data stripped)
-        // Individual columns (dominant_bias, etc.) are already present from SQL SELECT
-        return {
-            ...tradeWithoutEnhanced,
-            strategy: enhanced_data?.selected_signal?.strategy,
-            liquidation_side: enhanced_data?.selected_signal?.liquidation_side,
-            entry_mode: enhanced_data?.selected_signal?.entry_mode,
-            // Add minimal enhanced_data marker for client detection
-            enhanced_data: {
-                available: !!enhanced_data,
-                has_clusters: !!(enhanced_data?.clusters),
-                session_id: enhanced_data?.session_id
-            }
-        };
-    });
-}
-
 // Time-based pagination cache system
-const recentTradesCache = { data: [], lastUpdate: 0 };
-const historicalTradesCache = { data: [], lastUpdate: 0 };
-const assetsCache = { data: [], lastUpdate: 0 };
-const marketContextCache = { data: [], lastUpdate: 0 };
+const cache = createTradeCache(ssePool);
+const {recent: recentTradesCache,historical: historicalTradesCache,assets: assetsCache,market: marketContextCache}=cache.state;
+const updateRecentTradesCache=()=>cache.refresh('recent');
+const updateHistoricalTradesCache=()=>cache.refresh('historical');
+const updateAssetsCache=()=>cache.refresh('assets');
+const updateMarketContextCache=()=>cache.refresh('market');
 
 // Cache configuration - Enhanced responsiveness with randomized intervals
 function getRandomCacheInterval(base, variance = 0.3) {
@@ -254,194 +236,6 @@ const HISTORICAL_REFRESH_INTERVAL = 300000; // 5 minutes
 const ASSETS_REFRESH_INTERVAL = 60000;    // 1 minute
 const MARKET_REFRESH_INTERVAL = 120000;   // 2 minutes
 const VISIBILITY_THRESHOLD = 600000;      // 10 minutes
-
-// In-memory cache for optimized queries (legacy - will be replaced)
-const queryCache = new Map();
-const CACHE_TTL = 30000; // 30 seconds
-
-// Cache helper functions
-function getCacheKey(queryType, params = {}) {
-    return `${queryType}_${JSON.stringify(params)}`;
-}
-
-function getCachedData(key) {
-    const cached = queryCache.get(key);
-    if (cached && Date.now() - cached.timestamp < CACHE_TTL) {
-        return cached.data;
-    }
-    queryCache.delete(key);
-    return null;
-}
-
-function setCachedData(key, data) {
-    queryCache.set(key, { data, timestamp: Date.now() });
-    
-    // CRITICAL FIX: Limit cache size to prevent memory leak
-    if (queryCache.size > 5000) {
-        // Remove oldest entries
-        const entries = Array.from(queryCache.entries());
-        entries.sort((a, b) => a[1].timestamp - b[1].timestamp);
-        // Remove oldest 20%
-        const toRemove = Math.floor(entries.length * 0.2);
-        for (let i = 0; i < toRemove; i++) {
-            queryCache.delete(entries[i][0]);
-        }
-    }
-}
-
-// Time-based cache update functions
-async function updateRecentTradesCache() {
-    let client;
-    try {
-        client = await ssePool.connect();
-        
-        const tenMinutesAgo = new Date(Date.now() - VISIBILITY_THRESHOLD);
-        const recentQuery = `
-            SELECT t.id, t.asset, t.direction, t.entry_price, t.target_price, t.stop_price, 
-                   t.confidence, t.signal_type, t.risk_reward, t.file_timestamp, t.created_at,
-                   t.tp_hours, t.sl_hours, t.tp_range, t.sl_range, t.duration_confidence,
-                   t.source_file, t.current_price,
-                   t.dominant_bias, t.risk_assessment, t.long_quality_score, t.short_quality_score,
-                   t.long_cascade_probability, t.short_cascade_probability, t.overall_cascade_probability,
-                   t.directional_strength, t.total_clusters, t.long_cluster_count, t.short_cluster_count,
-                   t.volatility_level, t.trend_direction, t.market_bias,
-                   t.enhanced_data
-            FROM comprehensive_trades t
-            WHERE t.created_at > $1
-            ORDER BY t.created_at DESC
-            LIMIT 500;
-        `;
-        
-        const result = await client.query(recentQuery, [tenMinutesAgo]);
-        
-        // Transform rows: keep full enhanced_data in cache, but prepare for lightweight broadcast
-        recentTradesCache.data = result.rows;
-        recentTradesCache.lastUpdate = Date.now();
-        
-        log('info', `Updated recent trades cache: ${result.rows.length} trades (0-10min)`);
-        
-    } catch (error) {
-        MetricsCollector.recordError(error, 'cache-update');
-        log('error', 'Failed to update recent trades cache', {
-            message: error.message,
-            code: error.code,
-            detail: error.detail,
-            hint: error.hint,
-            stack: error.stack?.split('\n')[0] // First line of stack trace
-        });
-    } finally {
-        if (client) client.release();
-    }
-}
-
-async function updateHistoricalTradesCache() {
-    let client;
-    try {
-        client = await ssePool.connect();
-        
-        const tenMinutesAgo = new Date(Date.now() - VISIBILITY_THRESHOLD);
-        const historicalQuery = `
-            SELECT 
-                t.id, t.asset, t.direction, t.entry_price, t.target_price, t.stop_price,
-                t.current_price, t.confidence, t.risk_reward, t.tp_hours, t.sl_hours,
-                t.tp_range, t.sl_range, t.duration_confidence, t.signal_type,
-                t.source_file, t.file_timestamp, t.created_at,
-                t.dominant_bias, t.risk_assessment, t.long_quality_score, t.short_quality_score,
-                t.long_cascade_probability, t.short_cascade_probability, t.overall_cascade_probability,
-                t.directional_strength, t.total_clusters, t.long_cluster_count, t.short_cluster_count,
-                t.volatility_level, t.trend_direction, t.market_bias,
-                t.enhanced_data
-            FROM comprehensive_trades t
-            WHERE t.created_at <= $1
-            ORDER BY t.created_at DESC
-            LIMIT 2500;
-        `;
-        
-        const result = await client.query(historicalQuery, [tenMinutesAgo]);
-        
-        // Transform rows: keep full enhanced_data in cache, but prepare for lightweight broadcast
-        historicalTradesCache.data = result.rows;
-        historicalTradesCache.lastUpdate = Date.now();
-        
-        log('info', `Updated historical trades cache: ${result.rows.length} trades (10min+)`);
-        
-    } catch (error) {
-        log('error', 'Failed to update historical trades cache', {
-            message: error.message,
-            code: error.code,
-            detail: error.detail,
-            hint: error.hint,
-            stack: error.stack?.split('\n')[0]
-        });
-    } finally {
-        if (client) client.release();
-    }
-}
-
-async function updateAssetsCache() {
-    let client;
-    try {
-        client = await ssePool.connect();
-        
-        const assetsQuery = `
-            SELECT asset, COUNT(*) as trade_count
-            FROM comprehensive_trades
-            GROUP BY asset
-            ORDER BY trade_count DESC;
-        `;
-        
-        const result = await client.query(assetsQuery);
-        
-        assetsCache.data = result.rows;
-        assetsCache.lastUpdate = Date.now();
-        
-        log('info', `Updated assets cache: ${result.rows.length} assets`);
-        
-    } catch (error) {
-        log('error', 'Failed to update assets cache', {
-            message: error.message,
-            code: error.code,
-            detail: error.detail,
-            hint: error.hint,
-            stack: error.stack?.split('\n')[0]
-        });
-    } finally {
-        if (client) client.release();
-    }
-}
-
-async function updateMarketContextCache() {
-    let client;
-    try {
-        client = await ssePool.connect();
-        
-        const marketQuery = `
-            SELECT asset, atr_percent, volatility_level, trend_direction, created_at
-            FROM market_context
-            WHERE created_at > NOW() - INTERVAL '2 hours'
-            ORDER BY created_at DESC
-            LIMIT 500;
-        `;
-        
-        const result = await client.query(marketQuery);
-        
-        marketContextCache.data = result.rows;
-        marketContextCache.lastUpdate = Date.now();
-        
-        log('info', `Updated market context cache: ${result.rows.length} contexts`);
-        
-    } catch (error) {
-        log('error', 'Failed to update market context cache', {
-            message: error.message,
-            code: error.code,
-            detail: error.detail,
-            hint: error.hint,
-            stack: error.stack?.split('\n')[0]
-        });
-    } finally {
-        if (client) client.release();
-    }
-}
 
 // Database connection test function
 async function testDatabaseConnection() {
@@ -526,12 +320,13 @@ async function broadcastInitialDataToWaiting() {
     if (clientsNeedingInitialData.size === 0) return;
     
     // CRITICAL FIX: Don't send empty data - wait for cache to be populated
-    if (historicalTradesCache.data.length === 0) {
+    if (!historicalTradesCache.ready) {
         log('warn', `Skipping initial data broadcast - cache not yet populated (${clientsNeedingInitialData.size} clients waiting)`);
         return; // Keep clients in queue, will retry in 2 seconds
     }
     
     const clients = Array.from(clientsNeedingInitialData);
+    for (const id of clients) clientsNeedingInitialData.delete(id);
     log('info', `Broadcasting initial data to ${clients.length} waiting clients`);
     
     // Prepare lightweight broadcast data (strip full enhanced_data)
@@ -547,7 +342,7 @@ async function broadcastInitialDataToWaiting() {
     await broadcastToClientsAsync(clients, 'market-context', marketContextCache.data);
     
     // Clear the set - all clients have received initial data
-    clientsNeedingInitialData.clear();
+    // Clients arriving during this broadcast remain queued.
     
     log('info', `Initial data sent: ${historicalTradesCache.data.length} trades (lightweight), ${assetsCache.data.length} assets to ${sentTrades} clients (compressed)`);
 }
@@ -580,47 +375,6 @@ async function broadcastHeartbeat() {
         timestamp: new Date().toISOString(),
         startupMode: isInStartupGracePeriod() // Inform clients server is warming up
     });
-}
-
-// Background enhancement loading
-async function loadEnhancedDataAsync(clientId, trades) {
-    let client;
-    try {
-        // Check cache first
-        const cacheKey = getCacheKey('enhanced_data', { tradeIds: trades.map(t => t.id) });
-        const cached = getCachedData(cacheKey);
-        if (cached) {
-            sendToClient(clientId, 'enhanced-data', cached);
-            return;
-        }
-        
-        client = await ssePool.connect();
-        
-        // Load cluster data for specific trades only
-        const tradeIds = trades.map(t => t.id).slice(0, 10); // Limit to 10 trades
-        if (tradeIds.length > 0) {
-            const clusterQuery = `
-                SELECT t.id as trade_id, 
-                       COUNT(cd.id) as cluster_count,
-                       AVG(cd.trigger_probability) as avg_trigger_prob
-                FROM comprehensive_trades t
-                WHERE t.id = ANY($1)
-                GROUP BY t.id;
-            `;
-            
-            const clusters = await client.query(clusterQuery, [tradeIds]);
-            
-            // Cache and send enhanced data
-            const enhancedData = { clusters: clusters.rows };
-            setCachedData(cacheKey, enhancedData);
-            sendToClient(clientId, 'enhanced-data', enhancedData);
-        }
-        
-    } catch (error) {
-        log('error', 'Failed to load enhanced data', error.message);
-    } finally {
-        if (client) client.release();
-    }
 }
 
 // REST API REMOVED - Pure SSE architecture only
@@ -658,35 +412,6 @@ async function streamTradeDetails(clientId, tradeId) {
     }
 }
 
-// Security functions
-function checkFailedAuthLimit(ip) {
-    const now = Date.now();
-    const attempts = failedAttempts.get(ip) || [];
-    const recent = attempts.filter(time => now - time < FAILED_ATTEMPT_WINDOW);
-    
-    if (MAX_FAILED_ATTEMPTS > 0 && recent.length >= MAX_FAILED_ATTEMPTS) {
-        log('warn', `IP ${ip} blocked: ${recent.length} failed auth attempts`);
-        return false;
-    }
-    
-    return true;
-}
-
-function recordFailedAuth(ip) {
-    const now = Date.now();
-    const attempts = failedAttempts.get(ip) || [];
-    attempts.push(now);
-    
-    // CRITICAL FIX: Remove old attempts to prevent memory leak
-    const recentAttempts = attempts.filter(time => now - time < FAILED_ATTEMPT_WINDOW);
-    failedAttempts.set(ip, recentAttempts);
-    
-    // Cleanup: If no recent attempts, remove entry entirely
-    if (recentAttempts.length === 0) {
-        failedAttempts.delete(ip);
-    }
-}
-
 function checkConnectionLimits(ip) {
     // Production: Enforce limits on ALL IPs (no exemptions)
     // Only allow localhost exemption in development mode
@@ -713,191 +438,8 @@ function checkConnectionLimits(ip) {
     return { allowed: true };
 }
 
-// Auth validation function
-function validateAuth(signature, timestamp, clientId) {
-    try {
-        // Check timestamp (5 minute window)
-        const now = Date.now();
-        const requestTime = parseInt(timestamp);
-        if (!isFreshTimestamp(requestTime, now, AUTH_TIMEOUT)) {
-            log('warn', `Auth expired for ${clientId}: ${now - requestTime}ms old`);
-            return false;
-        }
 
-        // Generate expected signature
-        const challenge = `${timestamp}:${clientId}`;
-        const expected = crypto.createHmac('sha256', CLIENT_AUTH_KEY)
-            .update(challenge)
-            .digest('hex');
-        
-        const isValid = constantTimeEqual(signature, expected);
-        if (!isValid) {
-            log('warn', `Invalid signature for ${clientId}`);
-        }
-        
-        return isValid;
-    } catch (error) {
-        log('error', 'Auth validation error:', error.message);
-        return false;
-    }
-}
-
-// V3 Signal Webhook Endpoint - Authenticated
-app.post('/api/v3-signal', async (req, res) => {
-    const clientIP = req.ip || req.connection.remoteAddress;
-    
-    try {
-        // STEP 1: Authentication - Validate Bearer token (OPTIONAL)
-        const authHeader = req.headers.authorization;
-        const webhookSecret = process.env.V3_WEBHOOK_SECRET;
-        
-        // The read-only stream is separate from signal ingestion. Never accept writes
-        // if the operator has not configured a server-to-server credential.
-        if (!webhookSecret || !webhookSecret.trim()) {
-            log('error', 'V3 webhook is unavailable: missing server configuration');
-            return res.status(503).json({ error: 'Signal ingestion unavailable' });
-        }
-        if (!constantTimeEqual(authHeader, `Bearer ${webhookSecret}`)) {
-            log('warn', 'V3 webhook: Unauthorized request', { clientIP });
-            return res.status(401).json({ error: 'Unauthorized' });
-        }
-
-        // STEP 2: Validate payload format
-        const { signal } = req.body;
-        
-        if (!signal || typeof signal !== 'string') {
-            log('warn', `V3 webhook: Invalid payload from ${clientIP}`, { body: req.body });
-            return res.status(400).json({ 
-                error: 'Bad Request',
-                message: 'Missing or invalid "signal" field in payload'
-            });
-        }
-        
-        // STEP 3: Parse signal text
-        // Expected format: "🟢 BTC/USDT LONG\nEntry: 45000.50\nTP: 48000.00\nSL: 43500.00"
-        
-        // Extract trading pair (e.g., "BTC/USDT")
-        const pairMatch = signal.match(/([A-Z0-9]{2,10})\/([A-Z]{2,5})/);
-        if (!pairMatch) {
-            log('warn', `V3 webhook: No valid pair found in signal from ${clientIP}`, { signal });
-            return res.status(400).json({ 
-                error: 'Invalid Signal Format',
-                message: 'Could not extract trading pair (expected format: BTC/USDT)'
-            });
-        }
-        const asset = pairMatch[1]; // Just base asset: "BTC" from "BTC/USDT"
-        
-        // Extract direction (case-insensitive, word boundary)
-        const direction = /\blong\b/i.test(signal) ? 'long' : /\bshort\b/i.test(signal) ? 'short' : null;
-        if (!direction) {
-            log('warn', `V3 webhook: No direction found in signal from ${clientIP}`, { signal });
-            return res.status(400).json({ 
-                error: 'Invalid Signal Format',
-                message: 'Could not extract direction (expected LONG or SHORT in message)'
-            });
-        }
-        
-        // Extract prices using regex (handles "- Entry:" format)
-        const entryMatch = signal.match(/[-\s]*Entry[:\s]+(\d+\.?\d*)/i);
-        const tpMatch = signal.match(/[-\s]*TP[:\s]+(\d+\.?\d*)/i);
-        const slMatch = signal.match(/[-\s]*SL[:\s]+(\d+\.?\d*)/i);
-        const confidenceMatch = signal.match(/Confidence[:\s]+(\d+)%?/i);
-        
-        if (!entryMatch || !tpMatch || !slMatch) {
-            log('warn', `V3 webhook: Missing price data from ${clientIP}`, { 
-                signal,
-                found: { entry: !!entryMatch, tp: !!tpMatch, sl: !!slMatch }
-            });
-            return res.status(400).json({ 
-                error: 'Invalid Signal Format',
-                message: 'Could not extract Entry, TP, or SL prices'
-            });
-        }
-        
-        const entry_price = parseFloat(entryMatch[1]);
-        const target_price = parseFloat(tpMatch[1]);
-        const stop_price = parseFloat(slMatch[1]);
-        const confidence = confidenceMatch ? parseFloat(confidenceMatch[1]) / 100 : 0.75;
-        
-        // STEP 4: Validate price logic
-        if (direction === 'long') {
-            if (target_price <= entry_price) {
-                return res.status(400).json({ 
-                    error: 'Invalid Prices',
-                    message: 'LONG signal: TP must be > Entry'
-                });
-            }
-            if (stop_price >= entry_price) {
-                return res.status(400).json({ 
-                    error: 'Invalid Prices',
-                    message: 'LONG signal: SL must be < Entry'
-                });
-            }
-        } else { // short
-            if (target_price >= entry_price) {
-                return res.status(400).json({ 
-                    error: 'Invalid Prices',
-                    message: 'SHORT signal: TP must be < Entry'
-                });
-            }
-            if (stop_price <= entry_price) {
-                return res.status(400).json({ 
-                    error: 'Invalid Prices',
-                    message: 'SHORT signal: SL must be > Entry'
-                });
-            }
-        }
-        
-        // STEP 5: Insert to database
-        let client;
-        try {
-            client = await ssePool.connect();
-            
-            const query = `
-                INSERT INTO comprehensive_trades (
-                    asset, direction, entry_price, target_price, stop_price,
-                    confidence, signal_type, current_price, created_at
-                ) VALUES ($1, $2, $3, $4, $5, $6, 'v3', $3, NOW())
-                RETURNING id, created_at
-            `;
-            
-            const values = [asset, direction, entry_price, target_price, stop_price, confidence];
-            const result = await client.query(query, values);
-            const trade = result.rows[0];
-            
-            log('info', `V3 signal inserted: ${asset} ${direction} @ ${entry_price}`, {
-                trade_id: trade.id,
-                target: target_price,
-                stop: stop_price,
-                confidence: confidence,
-                source_ip: clientIP
-            });
-            
-            // STEP 6: Success response
-            res.status(200).json({ 
-                success: true,
-                trade_id: trade.id,
-                created_at: trade.created_at,
-                message: 'V3 signal processed and inserted to database'
-            });
-            
-        } finally {
-            if (client) client.release();
-        }
-        
-    } catch (error) {
-        log('error', 'V3 webhook processing error', {
-            error: error.message,
-            stack: error.stack?.split('\n')[0],
-            ip: clientIP
-        });
-        
-        res.status(500).json({ 
-            error: 'Internal Server Error',
-            message: process.env.NODE_ENV === 'development' ? error.message : 'Failed to process signal'
-        });
-    }
-});
+app.post('/api/v3-signal', createV3Handler({ssePool,log}));
 
 // Advanced request validation middleware
 function validateRequestFingerprint(req, res, next) {
@@ -1046,17 +588,7 @@ app.get('/trade/:id/enhanced', readLimiter, async (req, res) => {
             return res.status(400).json({ error: 'Invalid trade ID' });
         }
         
-        // Search in cache (memory lookup, no DB query)
-        // Try both string comparison and numeric comparison
-        let trade = recentTradesCache.data.find(t => 
-            t.id === tradeId || t.id === parseInt(tradeId) || String(t.id) === tradeId
-        );
-        if (!trade) {
-            trade = historicalTradesCache.data.find(t => 
-                t.id === tradeId || t.id === parseInt(tradeId) || String(t.id) === tradeId
-            );
-        }
-        
+        const trade = cache.findTrade(tradeId);
         if (!trade) {
             log('warn', `Trade ${tradeId} not found in cache (searched ${recentTradesCache.data.length + historicalTradesCache.data.length} trades)`);
             return res.status(404).json({ error: 'Trade not found in cache' });
@@ -1210,8 +742,8 @@ async function initializeCacheSystem() {
     
     // Start cache update timers with randomized intervals and retry logic
     function scheduleRandomRecentUpdate() {
-        setTimeout(() => {
-            updateCacheWithRetry(updateRecentTradesCache, 'recent-trades');
+        setTimeout(async () => {
+            await updateCacheWithRetry(updateRecentTradesCache, 'recent-trades');
             scheduleRandomRecentUpdate(); // Schedule next random update
         }, getRandomCacheInterval(RECENT_REFRESH_BASE));
     }
@@ -1238,14 +770,7 @@ async function initializeCacheSystem() {
             }
         }
         
-        // Clean queryCache Map (remove entries older than TTL)
-        for (const [key, value] of queryCache.entries()) {
-            if (now - value.timestamp > CACHE_TTL) {
-                queryCache.delete(key);
-            }
-        }
-        
-        log('info', `Memory cleanup: failedAttempts=${failedAttempts.size}, queryCache=${queryCache.size}, sseConnections=${sseConnections.size}`);
+        log('info', `Memory cleanup: failedAttempts=${failedAttempts.size}, sseConnections=${sseConnections.size}`);
     }, 60 * 60 * 1000); // Every hour
     
     // Initial cache population with retry logic
