@@ -1,6 +1,7 @@
 // Pure SSE Server - Streams all data, no API endpoints
 import 'dotenv/config';
 import express from 'express';
+import { constantTimeEqual, isFreshTimestamp, positiveLimit } from './stream-safety.js';
 import { Pool } from 'pg';
 import cors from 'cors';
 import crypto from 'crypto';
@@ -26,10 +27,10 @@ const CLIENT_AUTH_KEY = process.env.SSE_MASTER_KEY || "change_me_in_production";
 const AUTH_TIMEOUT = 300000; // 5 minutes
 
 // Security limits - DISABLED (to prevent 429 errors)
-const MAX_CONNECTIONS_PER_IP = 999999;  // Unlimited connections per IP
-const MAX_GLOBAL_CONNECTIONS = 999999; // Unlimited global connections
-const MAX_FAILED_ATTEMPTS = 999999;  // Unlimited auth attempts
-const FAILED_ATTEMPT_WINDOW = 1000; // 1 second - failures expire quickly
+const MAX_CONNECTIONS_PER_IP = positiveLimit(process.env.MAX_CONNECTIONS_PER_IP, 0);
+const MAX_GLOBAL_CONNECTIONS = positiveLimit(process.env.MAX_GLOBAL_CONNECTIONS, 1000);
+const MAX_FAILED_ATTEMPTS = positiveLimit(process.env.MAX_FAILED_AUTH_ATTEMPTS, 30);
+const FAILED_ATTEMPT_WINDOW = 10000; // 1 second - failures expire quickly
 
 // Startup grace period to prevent old data broadcasts
 const SERVER_STARTUP_TIME = Date.now();
@@ -762,7 +763,7 @@ function checkFailedAuthLimit(ip) {
     const attempts = failedAttempts.get(ip) || [];
     const recent = attempts.filter(time => now - time < FAILED_ATTEMPT_WINDOW);
     
-    if (recent.length >= MAX_FAILED_ATTEMPTS) {
+    if (MAX_FAILED_ATTEMPTS > 0 && recent.length >= MAX_FAILED_ATTEMPTS) {
         log('warn', `IP ${ip} blocked: ${recent.length} failed auth attempts`);
         return false;
     }
@@ -800,15 +801,13 @@ function checkConnectionLimits(ip) {
         }
     }
     
-    // DISABLED: No connection limits to prevent 429 errors
-    // if (!shouldExempt && ipConnections >= MAX_CONNECTIONS_PER_IP) {
-    //     return { allowed: false, reason: `IP connection limit reached (${MAX_CONNECTIONS_PER_IP} connections per user)` };
-    // }
-    
-    // DISABLED: No global connection limit
-    // if (sseConnections.size >= MAX_GLOBAL_CONNECTIONS) {
-    //     return { allowed: false, reason: `Server capacity reached (${MAX_GLOBAL_CONNECTIONS})` };
-    // }
+    // Per-IP limiting is optional because a tunnel or proxy can collapse client IPs.
+    if (MAX_CONNECTIONS_PER_IP > 0 && !shouldExempt && ipConnections >= MAX_CONNECTIONS_PER_IP) {
+        return { allowed: false, reason: 'IP connection limit reached' };
+    }
+    if (sseConnections.size >= MAX_GLOBAL_CONNECTIONS) {
+        return { allowed: false, reason: 'Server capacity reached' };
+    }
     
     return { allowed: true };
 }
@@ -819,7 +818,7 @@ function validateAuth(signature, timestamp, clientId) {
         // Check timestamp (5 minute window)
         const now = Date.now();
         const requestTime = parseInt(timestamp);
-        if (now - requestTime > AUTH_TIMEOUT) {
+        if (!isFreshTimestamp(requestTime, now, AUTH_TIMEOUT)) {
             log('warn', `Auth expired for ${clientId}: ${now - requestTime}ms old`);
             return false;
         }
@@ -830,7 +829,7 @@ function validateAuth(signature, timestamp, clientId) {
             .update(challenge)
             .digest('hex');
         
-        const isValid = signature === expected;
+        const isValid = constantTimeEqual(signature, expected);
         if (!isValid) {
             log('warn', `Invalid signature for ${clientId}`);
         }
@@ -851,24 +850,17 @@ app.post('/api/v3-signal', async (req, res) => {
         const authHeader = req.headers.authorization;
         const webhookSecret = process.env.V3_WEBHOOK_SECRET;
         
-        // Only check auth if V3_WEBHOOK_SECRET is configured
-        if (webhookSecret) {
-            const expectedAuth = `Bearer ${webhookSecret}`;
-            if (!authHeader || authHeader !== expectedAuth) {
-                log('warn', `V3 webhook: Unauthorized attempt from ${clientIP}`, {
-                    provided: authHeader ? 'Bearer ***' : 'none'
-                });
-                return res.status(401).json({ 
-                    error: 'Unauthorized',
-                    message: 'Invalid or missing authentication token'
-                });
-            }
-            log('info', `V3 webhook: Auth passed from ${clientIP}`);
-        } else {
-            // No auth required if V3_WEBHOOK_SECRET not set
-            log('info', `V3 webhook: Auth bypassed (V3_WEBHOOK_SECRET not configured) from ${clientIP}`);
+        // The read-only stream is separate from signal ingestion. Never accept writes
+        // if the operator has not configured a server-to-server credential.
+        if (!webhookSecret || !webhookSecret.trim()) {
+            log('error', 'V3 webhook is unavailable: missing server configuration');
+            return res.status(503).json({ error: 'Signal ingestion unavailable' });
         }
-        
+        if (!constantTimeEqual(authHeader, `Bearer ${webhookSecret}`)) {
+            log('warn', 'V3 webhook: Unauthorized request', { clientIP });
+            return res.status(401).json({ error: 'Unauthorized' });
+        }
+
         // STEP 2: Validate payload format
         const { signal } = req.body;
         

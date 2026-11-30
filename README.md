@@ -119,3 +119,7 @@ start-sse-server.bat
 - **Memory Watchdog** — Monitors heap usage, triggers GC, alerts on thresholds
 - **Telegram Alerts** — Optional alerts for critical events (configure `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env`)
 - **Winston Logging** — Rotating file + console logs with configurable levels
+
+## Read-only stream and ingestion boundaries
+
+The SSE stream distributes shared analytical cache data, not account-specific wallet or exchange credentials. Browser signing material is not a confidential credential; it is only a casual-access deterrent. Connection capacity is bounded globally (`MAX_GLOBAL_CONNECTIONS`, default 1000); per-IP limits are optional and should only be enabled when the proxy preserves distinct client identities. Capacity defaults are starting points, not measured guarantees. The signal-ingestion POST endpoint requires a separately configured `V3_WEBHOOK_SECRET`, and rejects requests if it is absent. Configure the matching token on the producer before deployment. These changes do not change wallet sign-in or trading authorization. A future deployment can replace the browser gate with an edge rate limiter or verified session credentials if needed.
