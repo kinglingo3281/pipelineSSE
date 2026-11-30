@@ -131,3 +131,7 @@ The SSE stream distributes shared analytical cache data, not account-specific wa
 ### Candidate data contract
 
 The ingestion watcher validates finite positive prices, actual take-profit/stop geometry, and consistent strategy/entry mode before writing trade rows. Empty analysis is preserved in the analysis session rather than emitted as a fabricated signal. The selected candidate metadata is retained within the existing JSON column and forwarded in the lightweight SSE payload without changing database schema. Legacy signal types remain available. No automatic breakout execution is added.
+
+### Offline stream benchmark
+
+`npm run benchmark:stream` opens 200 real local HTTP connections and broadcasts 20 compressed 500-row messages through the same framing/fanout module as the server. It reports delivered frames, failed writes, p95 fanout time and RSS delta. CI runs it without production credentials. Tune with `BENCH_CLIENTS`, `BENCH_ROUNDS`, and `BENCH_ROWS`. Slow clients are disconnected on overlapping backpressure or bounded drain timeout; `SSE_DRAIN_TIMEOUT_MS` and `SSE_MAX_BUFFERED_BYTES` are configurable. This tests transport fanout, not PostgreSQL, proxy, TLS or full production deployment capacity.

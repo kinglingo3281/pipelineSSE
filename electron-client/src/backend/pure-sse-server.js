@@ -11,7 +11,7 @@ import http from 'http';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import zlib from 'zlib';
+import { createFrame, writeFrame, fanout } from './stream-fanout.js';
 // Enhanced data watcher (external to electron-client)
 import EnhancedDataWatcher from '../../../enhanced-data-watcher.js';
 // Monitoring system
@@ -44,7 +44,7 @@ function isInStartupGracePeriod() {
 
 // Security tracking
 const failedAttempts = new Map();
-const connectionsByIP = new Map();
+const connectionIPs = new WeakMap();
 
 const app = express();
 const PORT = process.env.PORT || 8080;
@@ -178,142 +178,38 @@ function log(level, message, data = null) {
     }
 }
 
-// Build compressed SSE message (gzip + base64 encoded)
-function buildCompressedMessage(type, data) {
-    try {
-        // Serialize to JSON
-        const json = JSON.stringify({ 
-            type, 
-            data, 
-            timestamp: new Date().toISOString() 
-        });
-        
-        // Compress with gzip
-        const compressed = zlib.gzipSync(json);
-        
-        // Base64 encode for SSE transport
-        const encoded = compressed.toString('base64');
-        
-        // Debug: Log compression stats for large messages
-        if (json.length > 100000) {
-            const compressionRatio = ((1 - (compressed.length / json.length)) * 100).toFixed(1);
-            log('debug', `Compression: ${type} | Original: ${(json.length / 1024).toFixed(0)}KB → Compressed: ${(compressed.length / 1024).toFixed(0)}KB → Base64: ${(encoded.length / 1024).toFixed(0)}KB | Ratio: ${compressionRatio}%`);
-        }
-        
-        // Prefix with GZIP marker for client-side detection
-        return `data: GZIP:${encoded}\n\n`;
-    } catch (error) {
-        log('error', 'Failed to compress message', error.message);
-        // Fallback to uncompressed
-        return `data: ${JSON.stringify({ type, data, timestamp: new Date().toISOString() })}\n\n`;
-    }
+// Shared framing and bounded backpressure handling are independently load-tested.
+const streamWriteOptions = {
+    timeoutMs: positiveLimit(process.env.SSE_DRAIN_TIMEOUT_MS, 5000),
+    maxBufferedBytes: positiveLimit(process.env.SSE_MAX_BUFFERED_BYTES, 2 * 1024 * 1024),
+};
+function dropStream(clientId, res, error) {
+    if (sseConnections.get(clientId) !== res) return;
+    if (error) MetricsCollector.recordError(error, 'broadcast');
+    res.destroy();
 }
-
-// Build uncompressed SSE message (for connection confirmation only)
-function buildMessage(type, data) {
-    return `data: ${JSON.stringify({ type, data, timestamp: new Date().toISOString() })}\n\n`;
-}
-
-// Async broadcast to all clients with backpressure handling and compression
 async function broadcastToAllAsync(type, data) {
-    if (sseConnections.size === 0) return;
-    
-    const broadcastStart = Date.now();
-    const message = buildCompressedMessage(type, data);
-    const clients = Array.from(sseConnections.entries());
-    const CHUNK_SIZE = 10; // Process 10 clients at a time
-    
-    let successCount = 0;
-    let failCount = 0;
-    
-    // Process clients in chunks to handle backpressure
-    for (let i = 0; i < clients.length; i += CHUNK_SIZE) {
-        const chunk = clients.slice(i, i + CHUNK_SIZE);
-        
-        await Promise.all(
-            chunk.map(async ([clientId, res]) => {
-                try {
-                    const canWrite = res.write(message);
-                    
-                    // If TCP buffer is full, wait for drain event
-                    if (!canWrite) {
-                        await new Promise((resolve) => {
-                            res.once('drain', resolve);
-                            // Timeout after 5 seconds to prevent hanging
-                            setTimeout(resolve, 5000);
-                        });
-                    }
-                    
-                    successCount++;
-                } catch (error) {
-                    log('error', `Broadcast failed for ${clientId}`, error.message);
-                    MetricsCollector.recordError(error, 'broadcast');
-                    sseConnections.delete(clientId);
-                    failCount++;
-                }
-            })
-        );
-    }
-    
-    if (successCount > 0) {
-        log('info', `Broadcasted ${type} to ${successCount} clients (${failCount} failed, compressed)`);
-    }
-    
-    // Track broadcast metrics
-    const broadcastDuration = Date.now() - broadcastStart;
-    const messageSize = message.length;
-    MetricsCollector.recordBroadcast(broadcastDuration, successCount, messageSize);
+    if (!sseConnections.size) return;
+    const start = Date.now();
+    const frame = createFrame(type, data, true);
+    const result = await fanout(Array.from(sseConnections.entries()), frame, {
+        ...streamWriteOptions, onFailure: dropStream,
+    });
+    MetricsCollector.recordBroadcast(Date.now() - start, result.sent, Buffer.byteLength(frame));
+    if (result.sent) log('info', `Broadcasted ${type} to ${result.sent} clients (${result.failed} failed)`);
 }
-
-// Async broadcast to specific clients with backpressure and compression
 async function broadcastToClientsAsync(clientIds, type, data) {
-    if (clientIds.length === 0) return 0;
-    
-    const message = buildCompressedMessage(type, data);
-    const CHUNK_SIZE = 10;
-    let successCount = 0;
-    
-    for (let i = 0; i < clientIds.length; i += CHUNK_SIZE) {
-        const chunk = clientIds.slice(i, i + CHUNK_SIZE);
-        
-        await Promise.all(
-            chunk.map(async (clientId) => {
-                const res = sseConnections.get(clientId);
-                if (res) {
-                    try {
-                        const canWrite = res.write(message);
-                        
-                        if (!canWrite) {
-                            await new Promise((resolve) => {
-                                res.once('drain', resolve);
-                                setTimeout(resolve, 5000);
-                            });
-                        }
-                        
-                        successCount++;
-                    } catch (error) {
-                        log('error', `Broadcast failed for ${clientId}`, error.message);
-                        sseConnections.delete(clientId);
-                    }
-                }
-            })
-        );
-    }
-    
-    return successCount;
+    const clients = clientIds.map(id => [id, sseConnections.get(id)]).filter(([, res]) => res);
+    if (!clients.length) return 0;
+    const result = await fanout(clients, createFrame(type, data, true), {
+        ...streamWriteOptions, onFailure: dropStream,
+    });
+    return result.sent;
 }
-
-// Send to individual client (uncompressed, for connection confirmation only)
 function sendToClient(clientId, type, data) {
     const res = sseConnections.get(clientId);
-    if (res) {
-        try {
-            res.write(buildMessage(type, data));
-        } catch (error) {
-            log('error', `Failed to send to ${clientId}`, error.message);
-            sseConnections.delete(clientId);
-        }
-    }
+    if (res) void writeFrame(res, createFrame(type, data, false), streamWriteOptions)
+        .catch(error => dropStream(clientId, res, error));
 }
 
 // Prepare broadcast data - strip full enhanced_data to reduce size
@@ -801,7 +697,7 @@ function checkConnectionLimits(ip) {
     // Count current connections per IP
     let ipConnections = 0;
     for (const [clientId, res] of sseConnections) {
-        if (res.socket && res.socket.remoteAddress === ip) {
+        if (connectionIPs.get(res) === ip) {
             ipConnections++;
         }
     }
@@ -1111,6 +1007,7 @@ app.get(`/${STREAM_PATH}`, readLimiter, validateRequestFingerprint, (req, res) =
 
     // Store connection
     sseConnections.set(clientId, res);
+    connectionIPs.set(res, clientIP);
     log('info', `SSE client connected: ${clientId} from ${clientIP}`);
     
     // Track connection metrics

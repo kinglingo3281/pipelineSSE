@@ -22,3 +22,8 @@ jobs:
 
       - name: Unit tests
         run: npm test
+
+      - name: Loopback SSE load benchmark
+        run: npm run benchmark:stream
+      - name: Server syntax check
+        run: node --check electron-client/src/backend/pure-sse-server.js
