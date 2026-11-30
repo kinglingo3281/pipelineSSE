@@ -1,6 +1,7 @@
 // Pure SSE Server - Streams all data, no API endpoints
 import 'dotenv/config';
 import express from 'express';
+import rateLimit from 'express-rate-limit';
 import { constantTimeEqual, isFreshTimestamp, positiveLimit } from './stream-safety.js';
 import { Pool } from 'pg';
 import cors from 'cors';
@@ -23,14 +24,15 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 // Auth configuration
-const CLIENT_AUTH_KEY = process.env.SSE_MASTER_KEY || "change_me_in_production";
+const CLIENT_AUTH_KEY = process.env.SSE_MASTER_KEY || '';
+const STREAM_ACCESS_MODE = process.env.SSE_ACCESS_MODE === 'public' ? 'public' : 'legacy';
 const AUTH_TIMEOUT = 300000; // 5 minutes
 
-// Security limits - DISABLED (to prevent 429 errors)
+// Configurable resource limits
 const MAX_CONNECTIONS_PER_IP = positiveLimit(process.env.MAX_CONNECTIONS_PER_IP, 0);
 const MAX_GLOBAL_CONNECTIONS = positiveLimit(process.env.MAX_GLOBAL_CONNECTIONS, 1000);
 const MAX_FAILED_ATTEMPTS = positiveLimit(process.env.MAX_FAILED_AUTH_ATTEMPTS, 30);
-const FAILED_ATTEMPT_WINDOW = 10000; // 1 second - failures expire quickly
+const FAILED_ATTEMPT_WINDOW = 10000; // 10 seconds
 
 // Startup grace period to prevent old data broadcasts
 const SERVER_STARTUP_TIME = Date.now();
@@ -1041,9 +1043,10 @@ function decodeStreamPattern() {
 }
 
 const STREAM_PATH = decodeStreamPattern();
+const readLimiter = rateLimit({ windowMs: 60000, max: positiveLimit(process.env.SSE_READ_REQUESTS_PER_MINUTE, 300), standardHeaders: true, legacyHeaders: false });
 
 // SSE endpoint with obfuscated authentication
-app.get(`/${STREAM_PATH}`, validateRequestFingerprint, (req, res) => {
+app.get(`/${STREAM_PATH}`, readLimiter, validateRequestFingerprint, (req, res) => {
     const { a, t, c } = req.query;
     const clientIP = req.ip || req.connection.remoteAddress || req.socket.remoteAddress;
     
@@ -1062,41 +1065,41 @@ app.get(`/${STREAM_PATH}`, validateRequestFingerprint, (req, res) => {
         return;
     }
     
-    // Decode obfuscated parameters
-    let auth, timestamp, clientId;
-    try {
-        auth = a ? atob(a) : null;
-        timestamp = t ? parseInt(atob(t)) : null;
-        clientId = c ? atob(c) : null;
-    } catch (error) {
-        log('warn', `Failed to decode auth parameters from ${clientIP}`);
-        recordFailedAuth(clientIP);
-        res.status(401).json({ error: 'Invalid authentication format' });
-        return;
+    // Public mode exposes only the shared analytical stream; server limits still apply.
+    // Legacy mode is an optional compatibility gate, not wallet authentication.
+    let clientId;
+    if (STREAM_ACCESS_MODE === 'public') {
+        clientId = crypto.randomUUID();
+    } else {
+        if (!CLIENT_AUTH_KEY || CLIENT_AUTH_KEY === 'change_me_in_production') {
+            return res.status(503).json({ error: 'Stream gate not configured' });
+        }
+        let auth, timestamp;
+        try {
+            if (![a, t, c].every(value => typeof value === 'string' && value.length <= 512)) {
+                throw new Error('Invalid parameter');
+            }
+            auth = atob(a);
+            timestamp = Number(atob(t));
+            clientId = atob(c);
+        } catch {
+            recordFailedAuth(clientIP);
+            return res.status(401).json({ error: 'Invalid authentication format' });
+        }
+        if (!clientId || clientId.length > 128 || !validateAuth(auth, timestamp, clientId)) {
+            recordFailedAuth(clientIP);
+            return res.status(401).json({ error: 'Authentication failed' });
+        }
+        if (sseConnections.has(clientId)) {
+            return res.status(409).json({ error: 'Connection already active' });
+        }
     }
-    
-    // Validate authentication
-    if (!auth || !timestamp || !clientId) {
-        log('warn', `Missing auth parameters from ${clientIP}`);
-        recordFailedAuth(clientIP);
-        res.status(401).json({ error: 'Missing authentication parameters' });
-        return;
-    }
-    
-    if (!validateAuth(auth, timestamp, clientId)) {
-        log('warn', `Authentication failed for client: ${clientId} from ${clientIP}`);
-        recordFailedAuth(clientIP);
-        res.status(401).json({ error: 'Authentication failed' });
-        return;
-    }
-    
+
     // Set SSE headers with better keep-alive
     res.writeHead(200, {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
         'Connection': 'keep-alive',
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Headers': 'Cache-Control',
         'X-Accel-Buffering': 'no' // Disable nginx buffering
     });
     
@@ -1105,7 +1108,7 @@ app.get(`/${STREAM_PATH}`, validateRequestFingerprint, (req, res) => {
 
     // Store connection
     sseConnections.set(clientId, res);
-    log('info', `Authenticated SSE client connected: ${clientId} from ${clientIP}`);
+    log('info', `SSE client connected: ${clientId} from ${clientIP}`);
     
     // Track connection metrics
     MetricsCollector.recordConnection(clientId, clientIP);
@@ -1118,7 +1121,9 @@ app.get(`/${STREAM_PATH}`, validateRequestFingerprint, (req, res) => {
     log('info', `Client ${clientId} added to initial data queue (queue size: ${clientsNeedingInitialData.size})`);
 
     // Handle client disconnect
-    req.on('close', () => {
+    res.once('close', () => {
+        // An older response must not remove a newer connection with the same ID.
+        if (sseConnections.get(clientId) !== res) return;
         // Remove from waiting queue if still there
         if (clientsNeedingInitialData.has(clientId)) {
             clientsNeedingInitialData.delete(clientId);
@@ -1133,7 +1138,7 @@ app.get(`/${STREAM_PATH}`, validateRequestFingerprint, (req, res) => {
 });
 
 // Enhanced data endpoint - fetches from cache (no DB query)
-app.get('/trade/:id/enhanced', async (req, res) => {
+app.get('/trade/:id/enhanced', readLimiter, async (req, res) => {
     try {
         const tradeId = req.params.id; // Keep as string (could be UUID or integer)
         
@@ -1182,7 +1187,7 @@ app.get('/trade/:id/enhanced', async (req, res) => {
 });
 
 // Simple command endpoint for trade details
-app.get('/trade/:id', (req, res) => {
+app.get('/trade/:id', readLimiter, (req, res) => {
     const { id } = req.params;
     const clientId = req.query.client;
     

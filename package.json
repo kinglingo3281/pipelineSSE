@@ -3,10 +3,10 @@
   "version": "1.0.0",
   "type": "module",
   "description": "Real-time Server-Sent Events stream for trade signals and analysis",
-  "main": "app.js",
+  "main": "electron-client/src/backend/pure-sse-server.js",
   "scripts": {
-    "start": "node app.js",
-    "dev": "nodemon app.js",
+    "start": "node electron-client/src/backend/pure-sse-server.js",
+    "dev": "nodemon electron-client/src/backend/pure-sse-server.js",
     "test": "node --test tests/*.test.js",
     "setup-db": "node setup-database.js",
     "cleanup": "node -e \"require('./services/sseAuthManager').cleanupSSEData()\""
