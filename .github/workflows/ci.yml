@@ -62,12 +62,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: kinglingo3281/signalpipeline2
-          ref: fe5b8d71e793ba7e7faf0577aabe80ab0f0e7fff
+          ref: 92e082ae89a710b0b8195ba3c4f3ae4081a4cafd
           path: integration/analytics
       - uses: actions/checkout@v4
         with:
           repository: kinglingo3281/cryptoterminal
-          ref: f1f1cb8f915ba0190202b831d2e28db9b314bee8
+          ref: 7e34fb40bc0c1d7cf1a2554500939fc8a7c639ff
           path: integration/terminal
       - run: npm ci
       - run: pip install numpy pandas
