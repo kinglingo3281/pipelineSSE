@@ -1101,10 +1101,10 @@ app.get('/trade/:id', readLimiter, (req, res) => {
 
 // Health check
 app.get('/health', async (req, res) => {
+    let client;
     try {
-        const client = await ssePool.connect();
+        client = await ssePool.connect();
         await client.query('SELECT 1');
-        client.release();
         
         res.json({
             status: 'healthy',
@@ -1114,8 +1114,10 @@ app.get('/health', async (req, res) => {
     } catch (error) {
         res.status(500).json({
             status: 'unhealthy',
-            error: error.message
+            error: 'Database health check failed'
         });
+    } finally {
+        if (client) client.release();
     }
 });
 
@@ -1173,6 +1175,7 @@ if (httpsOptions && process.env.NODE_ENV === 'production') {
             ui: `https://localhost:${PORT}/trades.html`,
             health: `https://localhost:${PORT}/health`
         });
+        initializeCacheSystem();
     });
 } else {
     server = http.createServer(app);

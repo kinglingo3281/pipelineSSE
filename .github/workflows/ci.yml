@@ -27,3 +27,10 @@ jobs:
         run: npm run benchmark:stream
       - name: Server syntax check
         run: node --check electron-client/src/backend/pure-sse-server.js
+
+      - name: Connection ceiling stress benchmark
+        run: npm run benchmark:stream
+        env:
+          BENCH_CLIENTS: 1000
+          BENCH_ROUNDS: 10
+          BENCH_ROWS: 500

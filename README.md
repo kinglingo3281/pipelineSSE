@@ -135,3 +135,5 @@ The ingestion watcher validates finite positive prices, actual take-profit/stop 
 ### Offline stream benchmark
 
 `npm run benchmark:stream` opens 200 real local HTTP connections and broadcasts 20 compressed 500-row messages through the same framing/fanout module as the server. It reports delivered frames, failed writes, p95 fanout time and RSS delta. CI runs it without production credentials. Tune with `BENCH_CLIENTS`, `BENCH_ROUNDS`, and `BENCH_ROWS`. Slow clients are disconnected on overlapping backpressure or bounded drain timeout; `SSE_DRAIN_TIMEOUT_MS` and `SSE_MAX_BUFFERED_BYTES` are configurable. This tests transport fanout, not PostgreSQL, proxy, TLS or full production deployment capacity.
+
+CI also runs a 1,000-client loopback stress case with 10 broadcasts. Both cases check each client's exact frame sequence and count, not just total delivery. The configured server cap is not itself a production capacity guarantee.
