@@ -34,3 +34,49 @@ jobs:
           BENCH_CLIENTS: 1000
           BENCH_ROUNDS: 10
           BENCH_ROWS: 500
+
+  contract:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: contract
+          POSTGRES_PASSWORD: contract
+          POSTGRES_DB: contract
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U contract"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/checkout@v4
+        with:
+          repository: kinglingo3281/signalpipeline2
+          ref: fe5b8d71e793ba7e7faf0577aabe80ab0f0e7fff
+          path: integration/analytics
+      - uses: actions/checkout@v4
+        with:
+          repository: kinglingo3281/cryptoterminal
+          ref: f1f1cb8f915ba0190202b831d2e28db9b314bee8
+          path: integration/terminal
+      - run: npm ci
+      - run: pip install numpy pandas
+      - name: Generate real analytical contract fixture
+        working-directory: integration/analytics
+        run: python -m evaluation.export_contract_fixture /tmp/analysis-contract.json
+      - name: Verify persisted and streamed candidates against terminal
+        run: node --experimental-strip-types --test integration/contract.test.mjs
+        env:
+          CONTRACT_DATABASE_URL: postgres://contract:contract@127.0.0.1:5432/contract
+          CONTRACT_FIXTURE: /tmp/analysis-contract.json
+          TERMINAL_VALIDATOR: integration/terminal/src/utils/validatePassiveCandidate.ts

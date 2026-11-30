@@ -141,3 +141,7 @@ CI also runs a 1,000-client loopback stress case with 10 broadcasts. Both cases 
 ### Server module boundaries
 
 `trade-cache.js` owns read SQL, refresh coalescing, readiness and exact indexed lookups; `stream-payload.js` owns the lightweight wire projection; `stream-access.js` owns the legacy gate and failed-auth tracking; `v3-ingestion.js` owns the separate write endpoint. `analysis-repository.js` owns persistence of analysis records while the watcher handles file discovery and lifecycle. Empty historical caches are now treated as ready after a successful query; newly queued clients are no longer lost during a previous batch. Retried reads preserve the previous snapshot on failures. Tests use injected database clients without accessing production.
+
+### Cross-repository contract test
+
+The CI `contract` job checks out pinned analytics and terminal revisions, generates candidates using the real Python analytical functions, persists them through `AnalysisRepository` in a disposable PostgreSQL 16 table, refreshes the production cache query, transmits the compressed frame over loopback HTTP and runs the terminal's actual passive-entry validator. It verifies unchanged trade geometry and strategy metadata, and rejects breakout candidates on the passive path. The test schema is deliberately scoped to this public contract; it is not the private production database schema, and no exchange orders are submitted.
